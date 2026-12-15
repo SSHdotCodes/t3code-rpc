@@ -67,3 +67,26 @@ test("opencode databases and legacy JSON are read like T3", async () => {
   assert.deepEqual([m1.uncached, m1.cached, m1.cacheWrite, m1.output, m1.reasoning], [100, 40, 2, 10, 3], "output includes reasoning, like T3");
   assert.ok(recs.some((r) => r.key === "opencode:m9" && r.session === "ses2"));
 });
+
+test("daily T3 summary uses the latest complete unfiltered window and counts providers once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rpc-summary-"));
+  const now = new Date(2026, 11, 15, 12).getTime();
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const row = { day: "2026-12-15", provider: "opencode", records: 2, sessions: 1,
+    totals: { uncachedInputTokens: 1, cachedInputTokens: 10, cacheCreationTokens: 2, outputTokens: 4, reasoningTokens: 3 } };
+  const summary = { contractVersion: 6, timeZone: zone, sinceDay: "2026-11-01", untilDay: row.day,
+    readAt: new Date(now).toISOString(), buckets: [row, { ...row, day: "2026-11-16", provider: "codex" }, { ...row, day: "2026-11-15" }] };
+  const key = JSON.stringify([zone, summary.sinceDay, row.day, "day", null]);
+  const entries = [{ key, summary: { ...summary, readAt: new Date(now - 1000).toISOString(), buckets: [] } },
+    { key, summary }, { key: JSON.stringify([zone, summary.sinceDay, row.day, "day", "codex"]), summary: { ...summary, buckets: [] } }];
+  const path = join(dir, "usage-summary-cache-v1.json");
+  writeFileSync(path, JSON.stringify({ version: 1, contractVersion: 6, entries }));
+  const usage = await readUsagePage(dir, { windowDays: 30, now });
+  assert.equal(usage?.totals.total, 34);
+  assert.equal(usage?.today?.total, 17);
+  assert.equal(usage?.byDriver.opencode?.turns, 2);
+  assert.equal(usage?.totals.sessions, undefined);
+  assert.equal(await readUsagePage(dir, { windowDays: 90, now }), null);
+  writeFileSync(path, "{");
+  assert.equal(await readUsagePage(dir, { windowDays: 30, now }), null);
+});

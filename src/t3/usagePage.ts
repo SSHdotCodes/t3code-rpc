@@ -48,7 +48,7 @@ export function scanCachePath(userdataDir: string): string {
 }
 
 export function hasScanCache(userdataDir: string): boolean {
-  return existsSync(scanCachePath(userdataDir));
+  return existsSync(scanCachePath(userdataDir)) || readDailySummary(userdataDir, 1, Date.now()) !== null;
 }
 
 /** Parse T3's scan cache (memoised by file identity; the file only changes when T3 rescans). */
@@ -264,6 +264,59 @@ export interface UsagePageResult extends UsageSummary {
   cacheUpdatedAt: number;
 }
 
+// Recent T3 builds consolidate the scan cache and separate provider databases
+// into daily buckets. Re-scanning OpenCode alongside these would count it twice.
+function readDailySummary(dir: string, windowDays: number, now: number): UsagePageResult | null {
+  if (windowDays <= 0) return null;
+  const since = windowStartMs(windowDays, now);
+  const day = (ms: number) => {
+    const d = new Date(ms);
+    return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+  };
+  const start = day(since), end = day(now);
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let latest: UsagePageResult | null = null;
+  try {
+    const doc = JSON.parse(readFileSync(join(dir, "usage-summary-cache-v1.json"), "utf8"));
+    if (doc.version !== 1 || doc.contractVersion !== 6 || !Array.isArray(doc.entries)) return null;
+    for (const entry of doc.entries) {
+      try {
+        const key = JSON.parse(entry.key);
+        const s = entry.summary;
+        const updated = Date.parse(s.readAt);
+        if (key[3] !== "day" || key[4] !== null || s.timeZone !== zone || s.contractVersion !== 6 ||
+            !(s.sinceDay <= start && s.untilDay >= end) || !Array.isArray(s.buckets) ||
+            !Number.isFinite(updated) || (latest && latest.cacheUpdatedAt >= updated)) continue;
+        // A session can span several days and models. Bucket session counts cannot be added.
+        const blank = () => { const t = emptyTotals(); delete t.sessions; return t; };
+        const totals = blank(), today = blank();
+        const byDriver: Record<string, TokenTotals> = Object.create(null);
+        for (const row of s.buckets) {
+          if (typeof row.day !== "string" || typeof row.provider !== "string") throw Error("Invalid bucket");
+          if (row.day < start || row.day > end) continue;
+          const { uncachedInputTokens: fresh, cachedInputTokens: cached, cacheCreationTokens: write,
+            outputTokens: output, reasoningTokens: reasoning } = row.totals;
+          if (![fresh, cached, write, output, reasoning, row.records].every(n => Number.isSafeInteger(n) && n >= 0))
+            throw Error("Invalid token counts");
+          const targets = [totals, (byDriver[row.provider] ??= blank())];
+          if (row.day === end) targets.push(today);
+          for (const t of targets) {
+            t.input += fresh + cached + write;
+            t.cachedInput += cached;
+            t.cacheCreation += write;
+            t.output += output;
+            t.reasoning += reasoning;
+            t.total += fresh + cached + write + output;
+            t.turns += row.records;
+          }
+        }
+        latest = { windowDays, since, totals, today, byDriver, computedAt: now, source: "t3-usage", cacheUpdatedAt: updated };
+      } catch { /* Skip incomplete or incompatible entries. */ }
+    }
+  } catch { /* Missing or partially written cache. */ }
+  return latest;
+}
+
 function usageRecord(record: UsageRecord): CacheRecord {
   return {
     ts: record.timestampMs, provider: record.provider, session: record.sessionId,
@@ -278,6 +331,8 @@ function usageRecord(record: UsageRecord): CacheRecord {
  * Returns null when T3 hasn't written a scan cache yet (open the Usage page once).
  */
 export async function readUsagePage(userdataDir: string, opts: { windowDays: number; now?: number; extra?: CacheRecord[] }): Promise<UsagePageResult | null> {
+  const summary = opts.extra ? null : readDailySummary(userdataDir, opts.windowDays, opts.now ?? Date.now());
+  if (summary) return summary;
   const cache = readScanCache(userdataDir);
   if (!cache) return null;
   const now = opts.now ?? Date.now();
